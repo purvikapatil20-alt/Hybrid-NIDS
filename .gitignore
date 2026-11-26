@@ -8,6 +8,8 @@ venv/
 .venv/
 venv/
 ENV/
+*.pcap
+*.pcapng
 
 # Distribution / packaging
 .Python
@@ -21,6 +23,8 @@ logs/
 *.egg-info/
 .installed.cfg
 *.egg
+.pytest_cache/
+.coverage
 
 # IDE / Editor
 .vscode/

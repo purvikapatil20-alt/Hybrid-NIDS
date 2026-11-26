@@ -6,6 +6,9 @@ numpy>=1.24.0
 # Machine learning for anomaly detection
 scikit-learn>=1.4.0
 
+# PCAP processing
+scapy>=2.5.0
+
 # Visualization and reporting
 matplotlib>=3.8.0
 seaborn>=0.13.0
@@ -13,8 +16,5 @@ seaborn>=0.13.0
 # Data manipulation and time series
 python-dateutil>=2.8.0
 
-# Optional: PCAP processing
-# scapy>=2.5.0
-
-# Optional: Network integration
-# sockets>=1.0.0
+# Testing and assertions
+pytest>=8.0.0
