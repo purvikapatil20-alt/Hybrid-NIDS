@@ -34,3 +34,8 @@ logs/
 
 # OS
 .DS_Store
+# Backend generated files
+*.db
+*.sqlite
+*.sqlite3
+backend/temp_uploads/
