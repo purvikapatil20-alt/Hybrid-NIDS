@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.database.db import init_db, get_connection
+from backend.ml_integration import on_startup, health_ml_status, get_ml_wrapper
 from backend.routes.health import router as health_router
 from backend.routes.scans import router as scans_router
 from backend.routes.alerts import router as alerts_router
@@ -50,14 +51,16 @@ app.include_router(incidents_router, tags=["incidents"])
 
 # --- Startup event ---
 
-
 @app.on_event("startup")
 def on_startup() -> None:
-    """Initialize the database when the application starts."""
+    """Initialize the database and load the ML model if available."""
     logger.info("Initializing database...")
     conn = get_connection()
     conn.close()
     logger.info("Database initialized successfully.")
+
+    logger.info("Attempting to load ML model...")
+    on_startup()
 
 
 # --- Root endpoint ---

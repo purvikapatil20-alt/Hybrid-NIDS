@@ -7,7 +7,7 @@ from typing import Optional, Dict, Any, List
 from src.packet_analyzer import analyse_pcap
 from src.flow_extractor import extract_flows_from_pcap, FlowFeatures, summarise_flows
 from src.rule_engine import RuleEngine
-from src.ml_anomaly_detector import MLAnomalyDetector
+from backend.ml_integration import get_ml_wrapper, safe_ml_predict, build_ml_explanation_factors
 from src.hybrid_engine import HybridDetectionEngine, HybridAlert, MlFlowResult
 from src.correlation_engine import CorrelationEngine, CorrelatedIncident
 from src.explanation_engine import (
@@ -17,21 +17,6 @@ from src.explanation_engine import (
 )
 
 logger = logging.getLogger(__name__)
-
-# ---- ML detector (global, lazy-initialised) ----
-
-_ml_detector: Optional[MLAnomalyDetector] = None
-
-
-def _ensure_ml_detector():
-    """Lazy-initialise the ML anomaly detector."""
-    global _ml_detector
-    if _ml_detector is not None:
-        return
-    try:
-        _ml_detector = MLAnomalyDetector()
-    except Exception:
-        _ml_detector = None
 
 
 # ---- Pipeline orchestration -
@@ -67,6 +52,9 @@ def run_pipeline(pcap_path: str) -> Dict[str, Any]:
         return _failed_scan(scan_id, error, packet_info=packet_info)
 
     # Step 3: Hybrid detection (rule + ML combined)
+    # Use the globally loaded ML wrapper if available; otherwise rule-only.
+    ml_wrapper = get_ml_wrapper()
+
     try:
         hybrid_engine = HybridDetectionEngine()
         hybrid_alerts: List[HybridAlert] = hybrid_engine.detect_hybrid(flows)
@@ -102,8 +90,20 @@ def run_pipeline(pcap_path: str) -> Dict[str, Any]:
     for alert in hybrid_alerts or []:
         try:
             explanation = hybrid_alert_to_alert_explanation(alert)
-            # Convert to dict, ensuring no sets or unsupported types
+
+            # Attempt to add ML evidence factors if the wrapper is available
+            ml_evidence_factors: List[str] = []
+            if ml_wrapper is not None:
+                # Collect ML flow results from the hybrid alert
+                for ml_result in alert.ml_flow_results:
+                    if ml_result.anomaly_score is not None:
+                        ml_evidence_factors.append(
+                            f"score={ml_result.anomaly_score:.3f}"
+                        )
+
+            # Serialize explanation, ensuring no sets or unsupported types
             explanation_dict = _serialize_explanation(explanation)
+
             alert_explanations.append(
                 {
                     "alert_id": explanation.alert_id,
@@ -121,6 +121,7 @@ def run_pipeline(pcap_path: str) -> Dict[str, Any]:
                             "corroboration",
                         )
                     },
+                    "ml_evidence": ml_evidence_factors,
                 }
             )
         except Exception as exc:

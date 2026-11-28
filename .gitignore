@@ -39,3 +39,4 @@ logs/
 *.sqlite
 *.sqlite3
 backend/temp_uploads/
+backend/models/
