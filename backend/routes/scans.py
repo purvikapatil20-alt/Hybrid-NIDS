@@ -20,6 +20,7 @@ from backend.schemas import (
     IncidentSchema,
 )
 from backend.database.db import (
+    get_connection,
     insert_scan,
     get_scan,
     scan_exists,
@@ -60,37 +61,60 @@ def _validate_filename(filename: str) -> str:
     return safe_name
 
 
-def _save_uploaded_file(uploaded_file: UploadFile, safe_filename: str) -> tuple[str, str]:
-    """Save the uploaded file to a temporary directory and return (temp_path, safe_filename)."""
+async def _save_uploaded_file(uploaded_file: UploadFile, safe_filename: str) -> tuple[str, str, str]:
+    """Save the uploaded file to a temporary directory with chunked reading and size enforcement.
+
+    Returns (temp_path, safe_filename, original_filename).
+    Raises HTTPException 413 if file exceeds MAX_UPLOAD_SIZE.
+    """
     import tempfile
 
     tmpdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "temp_uploads")
     os.makedirs(tmpdir, exist_ok=True)
-    temp_path = os.path.join(tmpdir, safe_filename)
 
-    # Read and write the file content
-    content = uploaded_file.file.read()
-    if len(content) > MAX_UPLOAD_SIZE:
-        uploaded_file.file.close()
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error_code": "payload_too_large",
-                "detail": f"File too large: {len(content)} bytes. Maximum: {MAX_UPLOAD_SIZE} bytes",
-            },
-        )
+    # Use a unique temp filename (UUID prefix) so re‑uploads of the same name don't overwrite
+    _, ext = os.path.splitext(safe_filename)
+    unique_safe_name = f"{uuid.uuid4()}{ext}"
+    temp_path = os.path.join(tmpdir, unique_safe_name)
+
+    # Read and write in bounded chunks to enforce the 50 MB limit without loading the whole file
+    chunk_size = 1 * 1024 * 1024  # 1 MB
+    total_bytes = 0
 
     with open(temp_path, "wb") as f:
-        f.write(content)
+        while True:
+            chunk = await uploaded_file.read(chunk_size)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > MAX_UPLOAD_SIZE:
+                uploaded_file.file.close()
+                # Clean up partially written file
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
+                raise HTTPException(
+                    status_code=413,
+                    detail={
+                        "error_code": "payload_too_large",
+                        "detail": f"File too large: {total_bytes} bytes. Maximum: {MAX_UPLOAD_SIZE} bytes",
+                    }
+                )
+            f.write(chunk)
 
-    return temp_path, safe_filename
+    # Return both the unique safe name (for DB) and the original original filename
+    return temp_path, unique_safe_name, safe_filename
 
 
 @router.post(
     "/scans",
     response_model=UploadResponse,
     status_code=202,
-    responses={413: {"model": ErrorResponse}, 400: {"model": ValidationErrorResponse}},
+    responses={
+        413: {"model": ErrorResponse},
+        400: {"model": ValidationErrorResponse},
+    },
 )
 async def upload_scan(
     file: UploadFile = File(...),
@@ -99,9 +123,9 @@ async def upload_scan(
 
     - Accepts PCAP and PCAPNG files
     - Validates file extension
-    - Enforces maximum upload size (50 MB)
+    - Enforces maximum upload size (50 MB) via chunked reading
     - Generates a unique scan ID
-    - Saves the uploaded file temporarily
+    - Saves the uploaded file temporarily with a unique filename
     - Executes the detection pipeline
     - Returns the scan ID and initial status
     """
@@ -113,13 +137,12 @@ async def upload_scan(
             status_code=400, detail=str(exc), headers={"error_code": "invalid_extension"}
         ) from exc
 
-    # Save the uploaded file
+    # Save the uploaded file (chunked, size‑enforced, unique temp name)
     try:
-        temp_path, safe_filename = _save_uploaded_file(file, safe_filename)
+        temp_path, unique_safe_name, safe_filename = await _save_uploaded_file(file, original_filename)
     except HTTPException:
         raise
     except Exception as exc:
-        uploaded_file.file.close()
         raise HTTPException(
             status_code=400, detail=f"Failed to save uploaded file: {exc}"
         ) from exc
@@ -127,13 +150,11 @@ async def upload_scan(
         file.file.close()
 
     # Insert initial scan record
-    scan_id = str(uuid.uuid4()) if False else str(uuid.uuid4())
-    # Actually generate it properly
     scan_id = str(uuid.uuid4())
 
     insert_scan(
         scan_id=scan_id,
-        safe_filename=safe_filename,
+        safe_filename=unique_safe_name,
         original_filename=original_filename,
         status=ScanStatus.PENDING,
     )
@@ -169,6 +190,11 @@ async def upload_scan(
             alerts_count=0,
             incidents_count=0,
         )
+        # Clean up temp file after failed analysis
+        try:
+            os.remove(temp_path)
+        except Exception:
+            pass
         return UploadResponse(
             scan_id=scan_id,
             filename=safe_filename,
@@ -182,6 +208,11 @@ async def upload_scan(
             alerts_count=result.get("hybrid_alerts", 0),
             incidents_count=result.get("incidents", 0),
         )
+        # Clean up temp file after successful analysis
+        try:
+            os.remove(temp_path)
+        except Exception:
+            pass
         return UploadResponse(
             scan_id=scan_id,
             filename=safe_filename,
@@ -193,7 +224,7 @@ async def upload_scan(
 @router.get(
     "/scans/{scan_id}",
     response_model=ScanSummary,
-    responses={404: {"model": NotFoundResponse}},
+    responses={404: {"model": NotFoundResponse}}
 )
 async def get_scan_endpoint(
     scan_id: str = Path(..., description="The scan ID to retrieve"),
@@ -224,9 +255,61 @@ async def get_scan_endpoint(
 
 
 @router.get(
+    "/scans",
+    response_model=List[ScanSummary],
+    responses={200: {"description": "List of scan summaries, newest first"}}
+    )
+async def get_scans_listing(limit: int = 50, offset: int = 0) -> List[ScanSummary]:
+    """Retrieve a list of scan summaries, ordered by upload date (newest first).
+
+    Supports client-side pagination via ``limit`` and ``offset``.
+    Returns the most recently uploaded scans first.
+    """
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        # Get total count for pagination context
+        cursor.execute("SELECT COUNT(*) FROM scans")
+        total = cursor.fetchone()[0]
+
+        # Fetch page of scans ordered newest first
+        cursor.execute(
+            """
+            SELECT scan_id, original_filename, status,
+                   total_packets, total_bytes, duration,
+                   alerts_count, incidents_count, error_message, uploaded_at
+            FROM scans
+            ORDER BY uploaded_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    results: List[ScanSummary] = []
+    for row in rows:
+        results.append(
+            ScanSummary(
+                scan_id=row[0],
+                filename=row[1],
+                uploaded_at=None,  # opaque timestamp; not a public API focus
+                status=ScanStatus(row[2]) if isinstance(row[2], ScanStatus) else ScanStatus(row[2]),
+                total_packets=row[3] or 0,
+                total_bytes=row[4] or 0,
+                duration=float(row[5]) if row[5] is not None else 0.0,
+                alerts_count=row[6] or 0,
+                incidents_count=row[7] or 0,
+            )
+        )
+    return results
+
+
+@router.get(
     "/scans/{scan_id}/alerts",
     response_model=List[AlertSchema],
-    responses={404: {"model": NotFoundResponse}},
+    responses={404: {"model": NotFoundResponse}}
 )
 async def get_scan_alerts_endpoint(
     scan_id: str = Path(..., description="The scan ID to retrieve alerts from"),
@@ -238,10 +321,7 @@ async def get_scan_alerts_endpoint(
     # Get all alerts for this scan from the database
     conn = None
     try:
-        import sqlite3
-        conn = sqlite3.connect(
-            "C:/Users/purvi/OneDrive/Desktop/Hybrid -NIDS/backend/backend.db"
-        )
+        conn = get_connection()
         cursor = conn.cursor()
         cursor.execute(
             "SELECT * FROM alerts WHERE scan_id = ?", (scan_id,)
@@ -312,7 +392,7 @@ async def get_scan_alerts_endpoint(
 @router.get(
     "/scans/{scan_id}/incidents",
     response_model=List[IncidentSchema],
-    responses={404: {"model": NotFoundResponse}},
+    responses={404: {"model": NotFoundResponse}}
 )
 async def get_scan_incidents_endpoint(
     scan_id: str = Path(..., description="The scan ID to retrieve incidents from"),
@@ -324,10 +404,7 @@ async def get_scan_incidents_endpoint(
     # Get all incidents for this scan from the database
     conn = None
     try:
-        import sqlite3
-        conn = sqlite3.connect(
-            "C:/Users/purvi/OneDrive/Desktop/Hybrid -NIDS/backend/backend.db"
-        )
+        conn = get_connection()
         cursor = conn.cursor()
         cursor.execute(
             "SELECT * FROM incidents WHERE scan_id = ?", (scan_id,)

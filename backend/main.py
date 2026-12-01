@@ -52,7 +52,7 @@ app.include_router(incidents_router, tags=["incidents"])
 # --- Startup event ---
 
 @app.on_event("startup")
-def on_startup() -> None:
+def startup_event() -> None:
     """Initialize the database and load the ML model if available."""
     logger.info("Initializing database...")
     conn = get_connection()

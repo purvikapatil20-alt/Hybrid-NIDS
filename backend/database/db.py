@@ -375,6 +375,10 @@ def get_incident(incident_id: str, scan_id: str) -> Optional[Dict[str, Any]]:
         row = cursor.fetchone()
         if row is None:
             return None
+        # Column indices (using sqlite3.Row):
+        # 0: incident_id, 1: scan_id, 2: correlation_rules,
+        # 3: time_window_start, 4: time_window_end, 5: duration,
+        # 6: incident_score, 7: incident_evidence, 8: severity_summary, 9: explanation_json
         return {
             "incident_id": row[0],
             "scan_id": row[1],
@@ -382,10 +386,10 @@ def get_incident(incident_id: str, scan_id: str) -> Optional[Dict[str, Any]]:
             "time_window_start": row[3],
             "time_window_end": row[4],
             "duration": row[5],
-            "incident_score": float(row[5]) if row[5] is not None else 0.0,
-            "incident_evidence": row[6],
-            "severity_summary": row[7],
-            "explanation_json": row[8],
+            "incident_score": float(row[6]) if row[6] is not None else 0.0,
+            "incident_evidence": row[7],
+            "severity_summary": row[8],
+            "explanation_json": row[9],
         }
     finally:
         conn.close()
